@@ -1,0 +1,27 @@
+spring:
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/ledgerlite_auth}
+    username: ${DATABASE_USER:postgres}
+    password: ${DATABASE_PASSWORD:#password}
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+
+server:
+  port: 8080
+
+ledgerlite:
+  jwt:
+    secret: ${JWT_SECRET:9f2b7c1a5d3e4f609b8c7a2d1e0f3456a7b8c9d0e1f23456789ab0c1d2e3f45}
+    expiration-ms: ${JWT_EXP_MS:900000} # 15 minutes
+
+  refresh:
+    expiration-ms: ${REFRESH_EXP_MS:2592000000} # 30 days
+
+  otp:
+    ttl-seconds: ${OTP_TTL_SECONDS:300} # 5 minutes
+
+logging:
+  level:
+    root: INFO

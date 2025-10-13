@@ -1,0 +1,11 @@
+server:
+  port: 8084
+
+spring:
+  main:
+    banner-mode: "off"
+
+logging:
+  level:
+    root: INFO
+    com.ledgerlite.notification: DEBUG

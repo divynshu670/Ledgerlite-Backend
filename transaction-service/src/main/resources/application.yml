@@ -1,0 +1,28 @@
+server:
+  port: 8083
+
+kafka:
+  bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+outbox:
+  kafka:
+    topic: ledger-events
+    send-timeout-ms: 5000
+    poll:
+      ms: 5000
+
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/transaction_service
+    driver-class-name: org.postgresql.Driver
+    username: postgres
+    password: #password
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+
+services:
+  account-url: http://localhost:8081
+  ledger-url: http://localhost:8082
+  notification-url: http://localhost:8084

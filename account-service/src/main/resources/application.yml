@@ -1,0 +1,17 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/acctdb
+    username: postgres
+    password: #password
+    driver-class-name: org.postgresql.Driver
+
+
+  jpa:
+    hibernate:
+      ddl-auto: update   # use 'update' for dev; switch to 'validate' or 'none' in prod
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect  # ✅ Fix: remove typo in class name
+
+server:
+  port: 8081
