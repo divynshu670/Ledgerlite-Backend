@@ -17,12 +17,12 @@ public class JwtConfig {
     private String jwtSecret;
 
     @Bean
-    public JwtDecoder jwtDecoder() {
+    public ReactiveJwtDecoder reactiveJwtDecoder() {
         // Use javax.crypto.SecretKeySpec (implements javax.crypto.SecretKey)
         byte[] secretBytes = jwtSecret.getBytes(StandardCharsets.UTF_8);
         SecretKey hmacKey = new SecretKeySpec(secretBytes, "HmacSHA256");
 
-        NimbusJwtDecoder jwtDecoder = NimbusJwtDecoder.withSecretKey(hmacKey)
+        NimbusReactiveJwtDecoder jwtDecoder = NimbusReactiveJwtDecoder.withSecretKey(hmacKey)
                 .macAlgorithm(MacAlgorithm.HS256)
                 .build();
 

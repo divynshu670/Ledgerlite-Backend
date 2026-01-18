@@ -1,5 +1,5 @@
 //util/GlobalExceptionHandler
-package com.ledgerlite.notification_service.utli;
+package com.ledgerlite.notification_service.util;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;

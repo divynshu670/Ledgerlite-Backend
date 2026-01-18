@@ -9,4 +9,4 @@ CREATE TABLE ledger_entries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger_entries(account_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_ledger_transaction_pair ON ledger_entries(transaction_id, account_id, type);
+CREATE INDEX IF NOT EXISTS idx_ledger_transaction ON ledger_entries(transaction_id);

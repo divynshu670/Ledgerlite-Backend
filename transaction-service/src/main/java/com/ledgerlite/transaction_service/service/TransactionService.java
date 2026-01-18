@@ -1,17 +1,24 @@
 // service//TransactionService
 package com.ledgerlite.transaction_service.service;
 
+import com.ledgerlite.common.metrics.MetricsConfig;
+import com.ledgerlite.transaction_service.saga.SagaState;
+import com.ledgerlite.transaction_service.client.AccountClient;
+import com.ledgerlite.transaction_service.client.LedgerClient;
+import com.ledgerlite.transaction_service.client.NotificationClient;
 import com.ledgerlite.transaction_service.dto.TransferRequest;
 import com.ledgerlite.transaction_service.entity.TransactionRecord;
 import com.ledgerlite.transaction_service.repository.TransactionRepository;
 import com.ledgerlite.transaction_service.outbox.OutboxRepository;
+import io.micrometer.core.annotation.Timed;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import jakarta.transaction.Transactional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClientException;
-import org.springframework.web.client.RestTemplate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -23,25 +30,45 @@ public class TransactionService {
     private final Logger log = LoggerFactory.getLogger(TransactionService.class);
 
     private final TransactionRepository txRepo;
-    private final RestTemplate rest;
-    private final String accountUrl;
-    private final String ledgerUrl;
-    private final String notificationUrl;
-    private final OutboxRepository outboxRepo; // <--- added field
+    private final AccountClient accountClient;
+    private final LedgerClient ledgerClient;
+    private final NotificationClient notificationClient;
+    private final OutboxRepository outboxRepo;
+    private final MeterRegistry meterRegistry;
 
-    // Constructor: note OutboxRepository is injected and assigned
+    // Metrics
+    private final Counter transferSuccessCounter;
+    private final Counter transferFailureCounter;
+    private final Counter compensationCounter;
+    private final Timer transferTimer;
+
+    // Constructor: note OutboxRepository and MeterRegistry are injected
     public TransactionService(TransactionRepository txRepo,
-                              RestTemplate rest,
+                              AccountClient accountClient,
+                              LedgerClient ledgerClient,
+                              NotificationClient notificationClient,
                               OutboxRepository outboxRepo,
-                              @Value("${services.account-url}") String accountUrl,
-                              @Value("${services.ledger-url}") String ledgerUrl,
-                              @Value("${services.notification-url}") String notificationUrl) {
+                              MeterRegistry meterRegistry) {
         this.txRepo = txRepo;
-        this.rest = rest;
+        this.accountClient = accountClient;
+        this.ledgerClient = ledgerClient;
+        this.notificationClient = notificationClient;
         this.outboxRepo = outboxRepo;
-        this.accountUrl = accountUrl;
-        this.ledgerUrl = ledgerUrl;
-        this.notificationUrl = notificationUrl;
+        this.meterRegistry = meterRegistry;
+        
+        // Initialize metrics
+        this.transferSuccessCounter = Counter.builder(MetricsConfig.MetricNames.TRANSFER_SUCCESS)
+            .description("Number of successful transfers")
+            .register(meterRegistry);
+        this.transferFailureCounter = Counter.builder(MetricsConfig.MetricNames.TRANSFER_FAILURE)
+            .description("Number of failed transfers")
+            .register(meterRegistry);
+        this.compensationCounter = Counter.builder(MetricsConfig.MetricNames.COMPENSATION_EXECUTED)
+            .description("Number of compensation executions")
+            .register(meterRegistry);
+        this.transferTimer = Timer.builder(MetricsConfig.MetricNames.TRANSFER_DURATION)
+            .description("Duration of transfer operations")
+            .register(meterRegistry);
     }
 
     /**
@@ -49,7 +76,28 @@ public class TransactionService {
      * compensation on partial failures and emits a notification on success.
      */
     @Transactional
+    @Timed(value = "transfer.duration", description = "Time taken to execute transfer")
     public TransactionRecord transfer(TransferRequest req) {
+        return transferTimer.record(() -> {
+            // Business validation
+        if (req.getFromAccount().equals(req.getToAccount())) {
+            throw new IllegalArgumentException(
+                "Self-transfer not allowed: fromAccount and toAccount cannot be the same"
+            );
+        }
+        
+        if (req.getAmount().compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException(
+                "Transfer amount must be greater than zero"
+            );
+        }
+        
+        if (req.getAmount().compareTo(new BigDecimal("1000000")) > 0) { // Max 1M per transfer
+            throw new IllegalArgumentException(
+                "Transfer amount exceeds maximum allowed: " + req.getAmount()
+            );
+        }
+        
         // 1) Idempotency: return existing if idempotencyKey found
         if (req.getIdempotencyKey() != null) {
             Optional<TransactionRecord> existing = txRepo.findByIdempotencyKey(req.getIdempotencyKey());
@@ -59,7 +107,7 @@ public class TransactionService {
             }
         }
 
-        // 2) Create PENDING transaction
+        // 2) Create PENDING transaction with saga state
         TransactionRecord tx = TransactionRecord.builder()
                 .id(UUID.randomUUID())
                 .idempotencyKey(req.getIdempotencyKey())
@@ -67,10 +115,12 @@ public class TransactionService {
                 .toAccount(req.getToAccount())
                 .amount(req.getAmount())
                 .status("PENDING")
+                .sagaState(SagaState.PENDING.name())
                 .createdAt(Instant.now())
+                .lastUpdated(Instant.now())
                 .build();
         txRepo.save(tx);
-        log.info("Created PENDING transaction {}", tx.getId());
+        log.info("Created PENDING transaction {} with saga state {}", tx.getId(), tx.getSagaState());
 
         // Insert outbox row atomically with the transaction
         try {
@@ -95,54 +145,42 @@ public class TransactionService {
         boolean creditDone = false;
 
         try {
-            // 3) Check balance (simple read; production should prefer atomic debit at Account)
-            String balUrl = accountUrl + "/accounts/" + req.getFromAccount() + "/balance";
-            BigDecimal bal = rest.getForObject(balUrl, BigDecimal.class);
-            if (bal == null || bal.compareTo(req.getAmount()) < 0) {
-                tx.setStatus("FAILED");
-                txRepo.save(tx);
-                throw new IllegalStateException("INSUFFICIENT_FUNDS");
-            }
-
-            // 4) Write ledger entries
-            Map<String,Object> ledgerPayload = Map.of(
-                    "transactionId", tx.getId(),
-                    "entries", List.of(
-                            Map.of("accountId", req.getFromAccount(), "amount", req.getAmount(), "type", "DEBIT"),
-                            Map.of("accountId", req.getToAccount(),   "amount", req.getAmount(), "type", "CREDIT")
-                    )
-            );
-            rest.postForObject(ledgerUrl + "/ledger/entries", ledgerPayload, Object.class);
+            // Write ledger entries first (idempotent)
+            ledgerClient.writeTransferEntries(tx.getId(), req.getFromAccount(), req.getToAccount(), req.getAmount());
             ledgerWritten = true;
-            log.info("Ledger entries written for tx {}", tx.getId());
+            
+            // Update saga state to LEDGER_WRITTEN
+            updateSagaState(tx, SagaState.LEDGER_WRITTEN);
+            log.info("Ledger entries written for tx {}, saga state: {}", tx.getId(), tx.getSagaState());
 
-            // 5) Debit fromAccount
-            Map<String, Object> debitReq = Map.of("transactionId", tx.getId(), "amount", req.getAmount());
-            rest.postForObject(accountUrl + "/accounts/" + req.getFromAccount() + "/debit", debitReq, Object.class);
+            // Debit fromAccount (atomic check-and-debit prevents TOCTOU race)
+            accountClient.debit(req.getFromAccount(), tx.getId(), req.getAmount());
             debitDone = true;
-            log.info("Debited fromAccount {} for tx {}", req.getFromAccount(), tx.getId());
+            
+            // Update saga state to ACCOUNT_DEBITED
+            updateSagaState(tx, SagaState.ACCOUNT_DEBITED);
+            log.info("Debited fromAccount {} for tx {}, saga state: {}", req.getFromAccount(), tx.getId(), tx.getSagaState());
 
-            // 6) Credit toAccount
-            Map<String, Object> creditReq = Map.of("transactionId", tx.getId(), "amount", req.getAmount());
-            rest.postForObject(accountUrl + "/accounts/" + req.getToAccount() + "/credit", creditReq, Object.class);
+            // Credit toAccount
+            accountClient.credit(req.getToAccount(), tx.getId(), req.getAmount());
             creditDone = true;
-            log.info("Credited toAccount {} for tx {}", req.getToAccount(), tx.getId());
+            
+            // Update saga state to ACCOUNT_CREDITED
+            updateSagaState(tx, SagaState.ACCOUNT_CREDITED);
+            log.info("Credited toAccount {} for tx {}, saga state: {}", req.getToAccount(), tx.getId(), tx.getSagaState());
 
-            // 7) Success — mark transaction SUCCESS
+            // 7) Success — mark transaction SUCCESS and saga COMPLETED
             tx.setStatus("SUCCESS");
+            updateSagaState(tx, SagaState.COMPLETED);
             txRepo.save(tx);
+            
+            // Record success metric
+            transferSuccessCounter.increment();
+            recordSagaStateTransition(SagaState.COMPLETED);
 
             // 8) Emit event to notification (best-effort)
             try {
-                Map<String,Object> event = Map.of(
-                        "type", "TRANSFER_COMPLETED",
-                        "transactionId", tx.getId(),
-                        "fromAccount", req.getFromAccount(),
-                        "toAccount", req.getToAccount(),
-                        "amount", req.getAmount(),
-                        "occurredAt", Instant.now()
-                );
-                rest.postForObject(notificationUrl + "/events", event, Object.class);
+                notificationClient.sendTransferCompleted(tx.getId(), req.getFromAccount(), req.getToAccount(), req.getAmount(), Instant.now());
             } catch (Exception ex) {
                 log.warn("Failed to send notification event for tx {}: {}", tx.getId(), ex.getMessage());
             }
@@ -151,54 +189,67 @@ public class TransactionService {
 
         } catch (RestClientException | IllegalStateException ex) {
             log.error("Transfer failed for tx {}: {}", tx.getId(), ex.getMessage());
+            
+            // Record failure metric
+            transferFailureCounter.increment();
+
+            // Mark saga as COMPENSATING
+            updateSagaState(tx, SagaState.COMPENSATING);
+            String compensationLog = "";
+            
+            // Record compensation metric
+            compensationCounter.increment();
 
             // Compensation logic for partial failures
             try {
                 // If debit succeeded but credit failed — try to revert debit (credit back)
                 if (debitDone && !creditDone) {
                     UUID compTxId = UUID.randomUUID();
+                    compensationLog += String.format("Compensating debit for tx %s; ", tx.getId());
+                    
                     // 1) credit back the fromAccount to revert balance
-                    Map<String, Object> compCreditReq = Map.of("transactionId", compTxId, "amount", req.getAmount());
                     try {
-                        rest.postForObject(accountUrl + "/accounts/" + req.getFromAccount() + "/credit", compCreditReq, Object.class);
+                        accountClient.credit(req.getFromAccount(), compTxId, req.getAmount());
                         log.info("Compensating credit back to fromAccount {} with compTx {}", req.getFromAccount(), compTxId);
+                        compensationLog += String.format("Credited back %s to account %s; ", req.getAmount(), req.getFromAccount());
                     } catch (Exception inner) {
                         log.error("Compensation account credit failed for tx {}: {}", compTxId, inner.getMessage());
+                        compensationLog += String.format("Failed to credit back: %s; ", inner.getMessage());
                     }
 
                     // 2) Write reversing ledger entries to reflect compensation
-                    Map<String,Object> revertLedger = Map.of(
-                            "transactionId", compTxId,
-                            "entries", List.of(
-                                    Map.of("accountId", req.getFromAccount(), "amount", req.getAmount(), "type", "CREDIT"),
-                                    Map.of("accountId", req.getToAccount(),   "amount", req.getAmount(), "type", "DEBIT")
-                            )
-                    );
                     try {
-                        rest.postForObject(ledgerUrl + "/ledger/entries", revertLedger, Object.class);
+                        ledgerClient.writeReversingEntries(compTxId, req.getFromAccount(), req.getToAccount(), req.getAmount());
                         log.info("Wrote reversing ledger entries for compTx {}", compTxId);
+                        compensationLog += "Reversing ledger entries written; ";
                     } catch (Exception inner) {
                         log.error("Compensation ledger write failed for compTx {}: {}", compTxId, inner.getMessage());
+                        compensationLog += String.format("Failed reversing ledger: %s; ", inner.getMessage());
                     }
                 } else if (!debitDone && ledgerWritten) {
                     // If ledger was written but no account updates, write reversing ledger to keep ledger coherent
                     UUID compTxId = UUID.randomUUID();
-                    Map<String,Object> revertLedger = Map.of(
-                            "transactionId", compTxId,
-                            "entries", List.of(
-                                    Map.of("accountId", req.getFromAccount(), "amount", req.getAmount(), "type", "CREDIT"),
-                                    Map.of("accountId", req.getToAccount(),   "amount", req.getAmount(), "type", "DEBIT")
-                            )
-                    );
+                    compensationLog += String.format("Reversing ledger for tx %s; ", tx.getId());
+                    
                     try {
-                        rest.postForObject(ledgerUrl + "/ledger/entries", revertLedger, Object.class);
+                        ledgerClient.writeReversingEntries(compTxId, req.getFromAccount(), req.getToAccount(), req.getAmount());
                         log.info("Wrote reversing ledger entries for compTx {}", compTxId);
+                        compensationLog += "Reversing ledger entries written; ";
                     } catch (Exception inner) {
                         log.error("Compensation ledger write failed for compTx {}: {}", compTxId, inner.getMessage());
+                        compensationLog += String.format("Failed reversing ledger: %s; ", inner.getMessage());
                     }
                 }
+                
+                // Mark saga as COMPENSATED if compensation succeeded
+                tx.setCompensationDetails(compensationLog);
+                updateSagaState(tx, SagaState.COMPENSATED);
+                
             } catch (Exception compEx) {
                 log.error("Compensation flow raised an exception: {}", compEx.getMessage());
+                compensationLog += String.format("Compensation exception: %s", compEx.getMessage());
+                tx.setCompensationDetails(compensationLog);
+                updateSagaState(tx, SagaState.FAILED);
             }
 
             // Mark transaction as FAILED
@@ -207,6 +258,7 @@ public class TransactionService {
             // rethrow as runtime so controller can map to 409/500 as needed
             throw new RuntimeException(ex.getMessage(), ex);
         }
+        });
     }
 
     public Optional<TransactionRecord> findByIdempotencyKey(String key) {
@@ -215,5 +267,26 @@ public class TransactionService {
 
     public Optional<TransactionRecord> findById(UUID id) {
         return txRepo.findById(id);
+    }
+    
+    /**
+     * Update saga state and timestamp for transaction
+     */
+    private void updateSagaState(TransactionRecord tx, SagaState newState) {
+        tx.setSagaState(newState.name());
+        tx.setLastUpdated(Instant.now());
+        txRepo.save(tx);
+        recordSagaStateTransition(newState);
+    }
+    
+    /**
+     * Record saga state transition metric
+     */
+    private void recordSagaStateTransition(SagaState state) {
+        Counter.builder(MetricsConfig.MetricNames.SAGA_STATE_TRANSITION)
+            .tag("state", state.name())
+            .description("Saga state transitions")
+            .register(meterRegistry)
+            .increment();
     }
 }

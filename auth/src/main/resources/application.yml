@@ -5,15 +5,19 @@ spring:
     password: ${DATABASE_PASSWORD:#password}
   jpa:
     hibernate:
-      ddl-auto: update
+      ddl-auto: validate
     show-sql: false
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    locations: classpath:db/migration
 
 server:
   port: 8080
 
 ledgerlite:
   jwt:
-    secret: ${JWT_SECRET:9f2b7c1a5d3e4f609b8c7a2d1e0f3456a7b8c9d0e1f23456789ab0c1d2e3f45}
+    secret: ${JWT_SECRET:?JWT_SECRET environment variable must be set} # No default - force env var
     expiration-ms: ${JWT_EXP_MS:900000} # 15 minutes
 
   refresh:

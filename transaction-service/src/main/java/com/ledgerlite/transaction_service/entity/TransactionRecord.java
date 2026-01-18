@@ -35,6 +35,15 @@ public class TransactionRecord {
     @Column(nullable = false, length = 10)
     private String status; // PENDING | SUCCESS | FAILED
 
+    @Column(name = "saga_state", length = 20)
+    private String sagaState; // Tracks saga progress: PENDING, LEDGER_WRITTEN, ACCOUNT_DEBITED, etc.
+
     @Column(nullable = false)
     private Instant createdAt;
+
+    @Column(name = "last_updated")
+    private Instant lastUpdated;
+
+    @Column(name = "compensation_details", columnDefinition = "TEXT")
+    private String compensationDetails;
 }

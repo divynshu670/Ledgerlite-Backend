@@ -4,22 +4,21 @@ package com.ledgerlite.reconciliation_service.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import com.ledgerlite.reconciliation_service.client.AccountClient;
+import com.ledgerlite.reconciliation_service.client.LedgerClient;
+import com.ledgerlite.reconciliation_service.client.NotificationClient;
 import com.ledgerlite.reconciliation_service.dto.AccountDto;
 import com.ledgerlite.reconciliation_service.dto.LedgerEntryDto;
 import com.ledgerlite.reconciliation_service.entity.ReconciliationReport;
 import com.ledgerlite.reconciliation_service.repository.ReconciliationReportRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestTemplate;
-import org.springframework.web.client.RestClientException;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.*;
-import java.util.stream.Collectors;
 
 @Service
 public class ReconciliationService {
@@ -27,23 +26,21 @@ public class ReconciliationService {
     private final Logger log = LoggerFactory.getLogger(ReconciliationService.class);
 
     private final ReconciliationReportRepository repo;
-    private final RestTemplate rest;
     private final ObjectMapper mapper;
+    private final AccountClient accountClient;
+    private final LedgerClient ledgerClient;
+    private final NotificationClient notificationClient;
 
-    private final String accountUrl;
-    private final String ledgerUrl;
-    private final String notificationUrl;
-
-    public ReconciliationService(ReconciliationReportRepository repo, RestTemplate rest, ObjectMapper mapper,
-                                 @Value("${services.account-url}") String accountUrl,
-                                 @Value("${services.ledger-url}") String ledgerUrl,
-                                 @Value("${services.notification-url}") String notificationUrl) {
+    public ReconciliationService(ReconciliationReportRepository repo,
+                                 ObjectMapper mapper,
+                                 AccountClient accountClient,
+                                 LedgerClient ledgerClient,
+                                 NotificationClient notificationClient) {
         this.repo = repo;
-        this.rest = rest;
         this.mapper = mapper;
-        this.accountUrl = accountUrl;
-        this.ledgerUrl = ledgerUrl;
-        this.notificationUrl = notificationUrl;
+        this.accountClient = accountClient;
+        this.ledgerClient = ledgerClient;
+        this.notificationClient = notificationClient;
     }
 
     /**
@@ -65,7 +62,7 @@ public class ReconciliationService {
     public ReconciliationReport runReconciliationAndSave() {
         Instant started = Instant.now();
         List<Map<String, Object>> issuesList = new ArrayList<>();
-        List<AccountDto> accounts = fetchAccounts();
+        List<AccountDto> accounts = accountClient.fetchAccounts();
         int checked = 0;
 
         for (AccountDto acct : accounts) {
@@ -93,24 +90,24 @@ public class ReconciliationService {
 
         ReconciliationReport report = ReconciliationReport.builder()
                 .id(UUID.randomUUID())
+                .runName("Scheduled Reconciliation")
                 .runAt(started)
-                .accountsChecked(checked)
-                .mismatches(issuesList.size())
+                .finishedAt(Instant.now())
+                .status(issuesList.isEmpty() ? "SUCCESS" : "PARTIAL")
                 .issues(serializeSafe(issuesList))
-                .createdAt(Instant.now())
                 .build();
+        
+        // Set transient fields for backward compatibility
+        report.setAccountsChecked(checked);
+        report.setMismatches(issuesList.size());
 
         repo.save(report);
 
         // If mismatches found, optionally notify (best-effort)
         if (!issuesList.isEmpty()) {
             try {
-                Map<String,Object> event = Map.of(
-                        "type", "RECONCILIATION_ISSUE_FOUND",
-                        "payload", Map.of("reportId", report.getId(), "mismatches", issuesList.size(), "runAt", report.getRunAt().toString())
-                );
-                rest.postForObject(notificationUrl + "/events", event, Object.class);
-            } catch (RestClientException ex) {
+                notificationClient.sendReconciliationIssueFound(report.getId(), issuesList.size(), report.getRunAt());
+            } catch (Exception ex) {
                 log.warn("Failed to send reconciliation event: {}", ex.getMessage());
             }
         }
@@ -124,30 +121,14 @@ public class ReconciliationService {
      * NOTE: Account service must expose GET /accounts returning list of accounts.
      */
     protected List<AccountDto> fetchAccounts() {
-        try {
-            String url = accountUrl + "/accounts";
-            AccountDto[] arr = rest.getForObject(url, AccountDto[].class);
-            if (arr == null) return Collections.emptyList();
-            return Arrays.asList(arr);
-        } catch (RestClientException ex) {
-            log.error("Failed to fetch accounts from {} : {}", accountUrl, ex.getMessage());
-            return Collections.emptyList();
-        }
+        return accountClient.fetchAccounts();
     }
 
     /**
      * Fetch ledger entries for a specific account by calling Ledger service endpoint.
      */
     protected List<LedgerEntryDto> fetchLedgerEntriesForAccount(UUID accountId) {
-        try {
-            String url = ledgerUrl + "/ledger/accounts/" + accountId + "/entries";
-            LedgerEntryDto[] arr = rest.getForObject(url, LedgerEntryDto[].class);
-            if (arr == null) return Collections.emptyList();
-            return Arrays.asList(arr);
-        } catch (RestClientException ex) {
-            log.error("Failed to fetch ledger entries for account {}: {}", accountId, ex.getMessage());
-            return Collections.emptyList();
-        }
+        return ledgerClient.fetchLedgerEntriesForAccount(accountId);
     }
 
     private String serializeSafe(Object o) {

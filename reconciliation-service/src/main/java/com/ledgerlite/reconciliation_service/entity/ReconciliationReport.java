@@ -8,7 +8,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 @Entity
-@Table(name = "reconciliation_reports")
+@Table(name = "reconciliation_runs")
 @Getter @Setter @NoArgsConstructor @AllArgsConstructor @Builder
 public class ReconciliationReport {
 
@@ -16,20 +16,29 @@ public class ReconciliationReport {
     @Column(nullable = false, updatable = false)
     private UUID id;
 
-    @Column(nullable = false)
+    @Column(name = "run_name")
+    private String runName;
+
+    @Column(name = "started_at", nullable = false)
     private Instant runAt;
 
-    @Column(nullable = false)
-    private int accountsChecked;
+    @Column(name = "finished_at")
+    private Instant finishedAt;
 
     @Column(nullable = false)
-    private int mismatches;
+    private String status;
 
-    // JSON/text blob describing mismatches (simple string for portability)
-    @Lob
-    @Column(columnDefinition = "CLOB")
+    // Store details as JSON string (compatible with JSONB in PostgreSQL)
+    @Column(name = "details", columnDefinition = "TEXT")
     private String issues;
 
-    @Column(nullable = false)
+    // Computed fields for backward compatibility
+    @Transient
+    private int accountsChecked;
+
+    @Transient
+    private int mismatches;
+
+    @Column(name = "started_at", insertable = false, updatable = false)
     private Instant createdAt;
 }

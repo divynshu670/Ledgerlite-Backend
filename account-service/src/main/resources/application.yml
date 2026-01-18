@@ -8,10 +8,15 @@ spring:
 
   jpa:
     hibernate:
-      ddl-auto: update   # use 'update' for dev; switch to 'validate' or 'none' in prod
+      ddl-auto: validate   # use 'validate' to ensure Flyway manages schema
     properties:
       hibernate:
         dialect: org.hibernate.dialect.PostgreSQLDialect  # ✅ Fix: remove typo in class name
+  
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    locations: classpath:db/migration
 
 server:
   port: 8081

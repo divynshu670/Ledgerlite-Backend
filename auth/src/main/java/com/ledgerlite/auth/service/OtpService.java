@@ -5,6 +5,8 @@ package com.ledgerlite.auth.service;
 import com.ledgerlite.auth.entity.OtpEntity;
 import com.ledgerlite.auth.repository.OtpRepository;
 import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -19,6 +21,8 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class OtpService {
 
+    private static final Logger log = LoggerFactory.getLogger(OtpService.class);
+    private static final int MAX_OTP_ATTEMPTS = 3;
 
     private final OtpRepository otpRepository;
     private final PasswordEncoder passwordEncoder;
@@ -40,26 +44,63 @@ public class OtpService {
                 .consumed(false)
                 .build();
         otpRepository.save(otp);
-// Mock delivery: log to console (in prod send via provider)
-        System.out.println("[MOCK OTP DELIVERY] otpId=" + otp.getId() + " purpose=" + purpose + " code=" + code);
+        
+        // SECURITY: Never log the actual OTP code in production!
+        // For development/testing, OTP should be sent via proper channel (email/SMS)
+        log.info("OTP created: id={}, userId={}, purpose={}, expiresAt={}", 
+            otp.getId(), userId, purpose, otp.getExpiresAt());
+        
+        // TODO: In production, send OTP via email/SMS provider
+        // For now, mock delivery (only in dev/test environments)
+        if ("development".equals(System.getProperty("spring.profiles.active", "development"))) {
+            System.out.println("[MOCK OTP DELIVERY] OTP Code: " + code + " (otpId: " + otp.getId() + ")");
+        }
+        
         return otp;
     }
 
 
+    /**
+     * Verifies an OTP code with brute-force protection.
+     * 
+     * @param otpId The OTP identifier
+     * @param code The code to verify
+     * @return true if valid, false otherwise
+     * @throws IllegalStateException if OTP is consumed, expired, or max attempts exceeded
+     */
     public boolean verifyOtp(UUID otpId, String code) {
-        return otpRepository.findById(otpId)
-                .filter(o -> !o.isConsumed())
-                .filter(o -> o.getExpiresAt().isAfter(Instant.now()))
-                .map(o -> {
-                    boolean ok = passwordEncoder.matches(code, o.getCodeHash());
-                    if (ok) {
-                        o.setConsumed(true);
-                    } else {
-                        o.setAttempts(o.getAttempts() + 1);
-                    }
-                    otpRepository.save(o);
-                    return ok;
-                }).orElse(false);
+        OtpEntity otp = otpRepository.findById(otpId)
+                .orElseThrow(() -> new IllegalArgumentException("OTP not found: " + otpId));
+
+        // Check if already consumed
+        if (otp.isConsumed()) {
+            throw new IllegalStateException("OTP has already been used");
+        }
+
+        // Check if expired
+        if (otp.getExpiresAt().isBefore(Instant.now())) {
+            throw new IllegalStateException("OTP has expired");
+        }
+
+        // Check if max attempts exceeded (brute-force protection)
+        if (otp.getAttempts() >= MAX_OTP_ATTEMPTS) {
+            throw new IllegalStateException(
+                String.format("Maximum verification attempts (%d) exceeded for OTP: %s", 
+                    MAX_OTP_ATTEMPTS, otpId)
+            );
+        }
+
+        // Verify the code
+        boolean valid = passwordEncoder.matches(code, otp.getCodeHash());
+
+        if (valid) {
+            otp.setConsumed(true);
+        } else {
+            otp.setAttempts(otp.getAttempts() + 1);
+        }
+
+        otpRepository.save(otp);
+        return valid;
     }
 
 

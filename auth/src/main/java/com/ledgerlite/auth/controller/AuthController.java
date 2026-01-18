@@ -6,6 +6,12 @@ import com.ledgerlite.auth.dto.*;
 import com.ledgerlite.auth.entity.OtpEntity;
 import com.ledgerlite.auth.entity.UserEntity;
 import com.ledgerlite.auth.service.*;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -17,6 +23,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/auth")
 @RequiredArgsConstructor
+@Tag(name = "Authentication", description = "Operations related to user authentication and authorization")
 public class AuthController {
 
     private final UserService userService;
@@ -26,14 +33,24 @@ public class AuthController {
     private final LedgerliteProperties props;
 
     @PostMapping("/signup")
-    public ResponseEntity<?> signup(@RequestBody SignupRequest request) {
+    @Operation(summary = "User signup", description = "Register a new user account")
+    @ApiResponse(responseCode = "201", description = "User registered successfully",
+        content = @Content(mediaType = "application/json", 
+            schema = @Schema(type = "object", example = "{\"id\": \"uuid-string\", \"email\": \"user@example.com\"}")))
+    @ApiResponse(responseCode = "400", description = "Invalid user data")
+    public ResponseEntity<?> signup(@Valid @RequestBody SignupRequest request) {
         UserEntity u = userService.signup(request);
         Map<String, Object> resp = Map.of("id", u.getId(), "email", u.getEmail());
         return ResponseEntity.status(HttpStatus.CREATED).body(resp);
     }
 
     @PostMapping("/login")
-    public ResponseEntity<TokenResponse> login(@RequestBody LoginRequest request) {
+    @Operation(summary = "User login", description = "Authenticate user and return access/refresh tokens")
+    @ApiResponse(responseCode = "200", description = "Login successful",
+        content = @Content(mediaType = "application/json", 
+            schema = @Schema(implementation = TokenResponse.class)))
+    @ApiResponse(responseCode = "401", description = "Invalid credentials")
+    public ResponseEntity<TokenResponse> login(@Valid @RequestBody LoginRequest request) {
         UserEntity user = userService.authenticate(request);
         Map<String,Object> claims = Map.of("roles", user.getRoles());
         String accessToken = jwtService.generateAccessToken(user.getId().toString(), claims);
@@ -44,6 +61,11 @@ public class AuthController {
     }
 
     @PostMapping("/refresh")
+    @Operation(summary = "Refresh access token", description = "Generate a new access token using refresh token")
+    @ApiResponse(responseCode = "200", description = "Token refreshed successfully",
+        content = @Content(mediaType = "application/json", 
+            schema = @Schema(type = "object", example = "{\"accessToken\": \"jwt-token\", \"accessTokenExpiresInMs\": 900000}")))
+    @ApiResponse(responseCode = "401", description = "Invalid refresh token")
     public ResponseEntity<?> refresh(@RequestBody Map<String,String> body) {
         String refresh = body.get("refreshToken");
         String userId = body.get("userId");
@@ -58,6 +80,10 @@ public class AuthController {
     }
 
     @PostMapping("/otp/send")
+    @Operation(summary = "Send OTP", description = "Generate and send one-time password for verification")
+    @ApiResponse(responseCode = "200", description = "OTP sent successfully",
+        content = @Content(mediaType = "application/json", 
+            schema = @Schema(type = "object", example = "{\"otpId\": \"uuid-string\", \"expiresAt\": \"2023-12-01T10:00:00Z\"}")))
     public ResponseEntity<?> sendOtp(@RequestBody OtpRequest request) {
         UUID userId = null; // allow null for unauth flows; optionally pass userId
         OtpEntity otp = otpService.createOtp(userId, request.getPurpose());
@@ -65,6 +91,11 @@ public class AuthController {
     }
 
     @PostMapping("/otp/verify")
+    @Operation(summary = "Verify OTP", description = "Validate one-time password code")
+    @ApiResponse(responseCode = "200", description = "OTP verified successfully",
+        content = @Content(mediaType = "application/json", 
+            schema = @Schema(type = "object", example = "{\"verified\": true}")))
+    @ApiResponse(responseCode = "400", description = "Invalid OTP")
     public ResponseEntity<?> verifyOtp(@RequestBody OtpVerifyRequest request) {
         boolean ok = otpService.verifyOtp(request.getOtpId(), request.getCode());
         return ResponseEntity.ok(Map.of("verified", ok));
